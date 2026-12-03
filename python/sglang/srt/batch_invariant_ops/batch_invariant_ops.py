@@ -849,19 +849,40 @@ def _log_softmax_batch_invariant(input, dim, _half_to_float):
 
 
 def mean_batch_invariant(input, dim, keepdim=False, dtype: torch.dtype | None = None):
-    assert dtype is None or dtype == torch.float32, f"unsupported dtype: {dtype}"
+    assert dtype is None or dtype in {
+        torch.float16,
+        torch.bfloat16,
+        torch.float32,
+        torch.float64,
+    }, f"unsupported dtype: {dtype}"
+    if dim is None or len(dim) == 0:
+        assert input.dtype in {
+            torch.float16,
+            torch.bfloat16,
+            torch.float32,
+            torch.float64,
+        }, "only float types supported for now"
+        out_dtype = dtype if dtype is not None else input.dtype
+        n_elems = input.numel()
+        if n_elems == 0:
+            return torch.sum(input, dim=dim, keepdim=keepdim, dtype=out_dtype)
+        out = torch.sum(input, dim=dim, keepdim=keepdim, dtype=torch.float32) / n_elems
+        return out.to(out_dtype) if out.dtype != out_dtype else out
     if len(dim) == 1:
-        return mean_dim(input, dim[0], keepdim=keepdim)
+        return mean_dim(input, dim[0], keepdim=keepdim, dtype=dtype)
     else:
         assert input.dtype in {
             torch.float16,
             torch.bfloat16,
             torch.float32,
+            torch.float64,
         }, "only float types supported for now"
+        out_dtype = dtype if dtype is not None else input.dtype
         n_elems = 1
         for d in dim:
             n_elems *= input.shape[d]
-        return torch.sum(input, dim=dim, keepdim=keepdim, dtype=torch.float32) / n_elems
+        out = torch.sum(input, dim=dim, keepdim=keepdim, dtype=torch.float32) / n_elems
+        return out.to(out_dtype) if out.dtype != out_dtype else out
 
 
 @triton.jit
