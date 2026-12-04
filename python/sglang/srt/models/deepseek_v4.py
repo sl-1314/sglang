@@ -3398,12 +3398,26 @@ class DeepseekV4DecoderLayerBase(nn.Module):
 
     def refresh_mhc_norm_weight_cache(self):
         # Cache bf16 norm weights so the fused path does not allocate/cast per forward.
-        self._input_layernorm_weight_bf16 = (
-            self.input_layernorm.weight.data.bfloat16().contiguous()
-        )
-        self._post_attention_layernorm_weight_bf16 = (
-            self.post_attention_layernorm.weight.data.bfloat16().contiguous()
-        )
+        # Update in-place when already allocated to keep CUDA-graph captured data_ptr() invariant.
+        in_w = self.input_layernorm.weight.data
+        if (
+            self._input_layernorm_weight_bf16 is not None
+            and self._input_layernorm_weight_bf16.shape == in_w.shape
+            and self._input_layernorm_weight_bf16.device == in_w.device
+        ):
+            self._input_layernorm_weight_bf16.copy_(in_w)
+        else:
+            self._input_layernorm_weight_bf16 = in_w.bfloat16().contiguous()
+
+        post_w = self.post_attention_layernorm.weight.data
+        if (
+            self._post_attention_layernorm_weight_bf16 is not None
+            and self._post_attention_layernorm_weight_bf16.shape == post_w.shape
+            and self._post_attention_layernorm_weight_bf16.device == post_w.device
+        ):
+            self._post_attention_layernorm_weight_bf16.copy_(post_w)
+        else:
+            self._post_attention_layernorm_weight_bf16 = post_w.bfloat16().contiguous()
 
         from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
         from sglang.srt.runtime_context import get_exec
