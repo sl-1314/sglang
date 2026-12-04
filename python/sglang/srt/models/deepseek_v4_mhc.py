@@ -650,7 +650,17 @@ def post(
             and cfg.mult == 4
             and cfg.hidden == 5120
             and 1 <= x.shape[0] <= 64
-            and not is_deterministic
+            and (
+                not is_deterministic
+                or (
+                    x.dtype == residual.dtype == torch.bfloat16
+                    and post_mix.dtype == comb.dtype == torch.float32
+                    and x.is_contiguous()
+                    and residual.is_contiguous()
+                    and post_mix.is_contiguous()
+                    and comb.is_contiguous()
+                )
+            )
         ):
             return mhc_post_split_h(x, residual, post_mix, comb)
 

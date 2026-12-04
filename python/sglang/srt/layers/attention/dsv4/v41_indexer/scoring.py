@@ -466,45 +466,69 @@ def prefill_requests(
     ratio = inputs.compress_ratio
     indexer = inputs.indexer
     req, pos = inputs.req_rows, inputs.positions
-    if req is None:
-        # CP query rows are rank-local and remain grouped by request.
-        assert inputs.rows_per_request is not None
-        repeats = inputs.rows_per_request_device
-        if repeats is None:
-            repeats = async_h2d(
-                inputs.rows_per_request, dtype=torch.int32, device=pos.device
-            )
-        req = torch.repeat_interleave(
-            inputs.req_pool_indices, repeats, output_size=pos.numel()
-        )
-    assert inputs.seq_lens_cpu is not None
-    # First flattened-K column of each request row, as inputs.k_slots lays them out.
-    k_starts = dict(
-        zip(
-            inputs.req_pool_indices.tolist(),
-            itertools.accumulate((s // ratio for s in inputs.seq_lens_cpu), initial=0),
-        )
-    )
     inputs.reset_outputs()
     q = indexer.queries(inputs.q_lora, inputs.freqs_cis[pos])
     weights = indexer.head_weights(inputs.x)
     # A compressed position is visible once the query has passed its last token.
     compress_lens = (pos + 1) // ratio
     topk = indexer.index_topk
-    for r in torch.unique_consecutive(req).tolist():
-        tok = (req == r).nonzero().squeeze(1)
-        lens = compress_lens[tok]
-        lc = int(lens.max().item())
-        if lc == 0:
-            continue
+    assert inputs.seq_lens_cpu is not None
+
+    use_cpu_plan = (
+        inputs.req_rows is not None
+        and inputs.rows_per_request is not None
+        and len(inputs.rows_per_request) == len(inputs.seq_lens_cpu)
+        and sum(inputs.rows_per_request) == pos.numel()
+    )
+    if use_cpu_plan:
+        req_slices: List[Tuple[int, int, int, torch.Tensor]] = []
+        k_start = 0
+        row_start = 0
+        for seq_len, nrows in zip(inputs.seq_lens_cpu, inputs.rows_per_request):
+            lc = seq_len // ratio
+            k_end = k_start + lc
+            row_end = row_start + nrows
+            if nrows > 0 and lc > 0:
+                tok = torch.arange(row_start, row_end, device=pos.device)
+                req_slices.append((k_start, lc, tok, compress_lens[row_start:row_end]))
+            k_start = k_end
+            row_start = row_end
+    else:
+        if req is None:
+            assert inputs.rows_per_request is not None
+            repeats = inputs.rows_per_request_device
+            if repeats is None:
+                repeats = async_h2d(
+                    inputs.rows_per_request, dtype=torch.int32, device=pos.device
+                )
+            req = torch.repeat_interleave(
+                inputs.req_pool_indices, repeats, output_size=pos.numel()
+            )
+        # First flattened-K column of each request row, as inputs.k_slots lays them out.
+        k_starts = dict(
+            zip(
+                inputs.req_pool_indices.tolist(),
+                itertools.accumulate((s // ratio for s in inputs.seq_lens_cpu), initial=0),
+            )
+        )
+        req_slices = []
+        for r in torch.unique_consecutive(req).tolist():
+            tok = (req == r).nonzero().squeeze(1)
+            lens = compress_lens[tok]
+            lc = int(lens.max().item())
+            if lc == 0:
+                continue
+            req_slices.append((k_starts[r], lc, tok, lens))
+
+    for k_start, lc, tok, lens in req_slices:
         j = torch.arange(lc, device=pos.device)
-        slots = inputs.k_slots[k_starts[r] : k_starts[r] + lc]
+        slots = inputs.k_slots[k_start : k_start + lc]
         # Dequantize only this request's visible K rows; the table is pool-sized.
         index_k = pool.get_low_ratio_index_k_dequant(inputs.layer_id, slots)
         # Keep BF16 GEMM output rows aligned for Hopper tensor-core kernels.
-        # Pad K once per request; padded positions never enter selection.
+        # Pad K to 512-row buckets so DeepGEMM reuses cached kernels across arbitrary prompt lengths.
         if index_k.is_cuda and index_k.dtype == torch.bfloat16 and lc >= 1024:
-            score_width = (lc + 63) // 64 * 64
+            score_width = (lc + 511) // 512 * 512
             if score_width != lc:
                 index_k = torch.nn.functional.pad(index_k, (0, 0, 0, score_width - lc))
         request = RequestScores(

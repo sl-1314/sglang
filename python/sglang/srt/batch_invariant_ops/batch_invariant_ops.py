@@ -22,6 +22,11 @@ if _is_npu:
 if ENABLE_JIT_DEEPGEMM:
     import deep_gemm
 
+try:
+    from flashinfer.norm import rmsnorm as _flashinfer_rmsnorm
+except Exception:
+    _flashinfer_rmsnorm = None
+
 _ENABLE_MM_DEEPGEMM = get_bool_env_var(
     "SGLANG_BATCH_INVARIANT_OPS_ENABLE_MM_DEEPGEMM", "1"
 )
@@ -208,6 +213,149 @@ def _matmul_persistent_configs() -> dict:
             "matrix_instr_nonkdim": 16,
         }
     return configs
+
+
+@triton.jit
+def _matmul_small_n_splitk_kernel(
+    a_ptr,
+    b_ptr,
+    partial_ptr,
+    M,
+    N,
+    K,
+    stride_am,
+    stride_ak,
+    stride_bk,
+    stride_bn,
+    stride_pk,
+    stride_pm,
+    stride_pn,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    SPLIT_K: tl.constexpr,
+):
+    pid_mn = tl.program_id(0)
+    pid_sk = tl.program_id(1)
+    num_n = tl.cdiv(N, BLOCK_N)
+    pid_m = pid_mn // num_n
+    pid_n = pid_mn % num_n
+
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+
+    k_per_split = tl.cdiv(tl.cdiv(K, SPLIT_K), BLOCK_K) * BLOCK_K
+    k_start = pid_sk * k_per_split
+    k_end = tl.minimum(k_start + k_per_split, K)
+
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    for k0 in range(k_start, k_end, BLOCK_K):
+        offs_k = k0 + tl.arange(0, BLOCK_K)
+        a = tl.load(
+            a_ptr + offs_m[:, None].to(tl.int64) * stride_am + offs_k[None, :].to(tl.int64) * stride_ak,
+            mask=(offs_m[:, None] < M) & (offs_k[None, :] < K),
+            other=0.0,
+        )
+        b = tl.load(
+            b_ptr + offs_k[:, None].to(tl.int64) * stride_bk + offs_n[None, :].to(tl.int64) * stride_bn,
+            mask=(offs_k[:, None] < K) & (offs_n[None, :] < N),
+            other=0.0,
+        )
+        acc = tl.dot(a, b, acc)
+
+    tl.store(
+        partial_ptr + pid_sk * stride_pk + offs_m[:, None] * stride_pm + offs_n[None, :] * stride_pn,
+        acc,
+        mask=(offs_m[:, None] < M) & (offs_n[None, :] < N),
+    )
+
+
+@triton.jit
+def _matmul_small_n_splitk_reduce_kernel(
+    partial_ptr,
+    bias_ptr,
+    c_ptr,
+    M,
+    N,
+    stride_pk,
+    stride_pm,
+    stride_pn,
+    stride_cm,
+    stride_cn,
+    HAS_BIAS: tl.constexpr,
+    SPLIT_K: tl.constexpr,
+    BLOCK_E: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    total = M * N
+    offs = pid * BLOCK_E + tl.arange(0, BLOCK_E)
+    mask = offs < total
+    m = offs // N
+    n = offs % N
+    acc = tl.zeros((BLOCK_E,), dtype=tl.float32)
+    for sk in range(SPLIT_K):
+        acc += tl.load(partial_ptr + sk * stride_pk + m * stride_pm + n * stride_pn, mask=mask, other=0.0)
+    if HAS_BIAS:
+        acc += tl.load(bias_ptr + n, mask=mask, other=0.0).to(tl.float32)
+    tl.store(c_ptr + m * stride_cm + n * stride_cn, acc.to(c_ptr.dtype.element_ty), mask=mask)
+
+
+def _matmul_small_n_splitk_triton(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    out_dtype: torch.dtype,
+    bias: torch.Tensor | None = None,
+) -> torch.Tensor:
+    M, K = a.shape
+    _, N = b.shape
+    c = torch.empty((M, N), device=a.device, dtype=out_dtype)
+    if M == 0 or N == 0:
+        return c
+    split_k = 16 if K >= 4096 else 4
+    bm = 16
+    bn = max(16, triton.next_power_of_2(N))
+    bk = 64
+    partial = torch.empty((split_k, M, N), device=a.device, dtype=torch.float32)
+    grid = (triton.cdiv(M, bm) * triton.cdiv(N, bn), split_k)
+    _matmul_small_n_splitk_kernel[grid](
+        a,
+        b,
+        partial,
+        M,
+        N,
+        K,
+        a.stride(0),
+        a.stride(1),
+        b.stride(0),
+        b.stride(1),
+        partial.stride(0),
+        partial.stride(1),
+        partial.stride(2),
+        BLOCK_M=bm,
+        BLOCK_N=bn,
+        BLOCK_K=bk,
+        SPLIT_K=split_k,
+        num_warps=4,
+        num_stages=3,
+    )
+    grid_r = (triton.cdiv(M * N, 256),)
+    _matmul_small_n_splitk_reduce_kernel[grid_r](
+        partial,
+        bias,
+        c,
+        M,
+        N,
+        partial.stride(0),
+        partial.stride(1),
+        partial.stride(2),
+        c.stride(0),
+        c.stride(1),
+        HAS_BIAS=bias is not None,
+        SPLIT_K=split_k,
+        BLOCK_E=256,
+        num_warps=4,
+    )
+    return c
 
 
 def _matmul_persistent_triton(
@@ -566,6 +714,18 @@ def matmul_persistent(
         and K > _SEGMENT_MIN_K
     ):
         return _matmul_segmented_triton(a=a, b=b, bias=bias, out_dtype=out_dtype)
+
+    if (
+        not _is_gfx95
+        and N < 64
+        and K >= 512
+        and K % 64 == 0
+        and a.is_cuda
+        and a.dtype in (torch.bfloat16, torch.float16)
+        and b.dtype == a.dtype
+        and (bias is None or bias.dim() == 1)
+    ):
+        return _matmul_small_n_splitk_triton(a=a, b=b, out_dtype=out_dtype, bias=bias)
 
     return _matmul_persistent_triton(a=a, b=b, bias=bias, out_dtype=out_dtype)
 
@@ -1019,6 +1179,50 @@ def bmm_batch_invariant(a, b, *, out=None):
         N = b.shape[2]
         dtype = a.dtype
 
+        if (
+            _ENABLE_MM_DEEPGEMM
+            and ENABLE_JIT_DEEPGEMM
+            and not _is_gfx95
+            and a.is_cuda
+            and dtype == torch.bfloat16
+            and B > 0
+            and M > 0
+            and K >= 64
+            and N >= 64
+            and K % 16 == 0
+            and N % 16 == 0
+            and a.transpose(0, 1).is_contiguous()
+            and b.transpose(1, 2).is_contiguous()
+        ):
+            get_deterministic = getattr(deep_gemm, "get_deterministic_algorithms", None)
+            deterministic = get_deterministic() if get_deterministic else True
+            if not deterministic:
+                deep_gemm.use_deterministic_algorithms(True)
+            try:
+                if out is not None and out.transpose(0, 1).is_contiguous():
+                    out_tok = out.transpose(0, 1)
+                    deep_gemm.einsum(
+                        "bhr,hdr->bhd",
+                        a.transpose(0, 1),
+                        b.transpose(1, 2),
+                        out_tok,
+                    )
+                    return out
+                out_tok = torch.empty((M, B, N), device=a.device, dtype=dtype)
+                deep_gemm.einsum(
+                    "bhr,hdr->bhd",
+                    a.transpose(0, 1),
+                    b.transpose(1, 2),
+                    out_tok,
+                )
+                if out is not None:
+                    out.copy_(out_tok.transpose(0, 1))
+                    return out
+                return out_tok.transpose(0, 1)
+            finally:
+                if not deterministic:
+                    deep_gemm.use_deterministic_algorithms(False)
+
         # Allocate output
         if out is None:
             c = torch.empty((B, M, N), device=a.device, dtype=dtype)
@@ -1182,6 +1386,16 @@ def rms_norm(
     weight = weight.contiguous()
 
     n_rows, n_cols = input_2d.shape
+    if (
+        _flashinfer_rmsnorm is not None
+        and input_2d.is_cuda
+        and input_2d.dtype in (torch.bfloat16, torch.float16)
+        and weight.dtype == input_2d.dtype
+        and n_cols % 8 == 0
+        and n_cols <= 8192
+    ):
+        output = _flashinfer_rmsnorm(input_2d, weight, eps=float(eps))
+        return output.reshape(original_shape)
 
     output = torch.empty_like(input_2d)
     BLOCK_SIZE = 1024
@@ -1388,12 +1602,19 @@ def _rms_norm_aten_compat(input, normalized_shape, weight=None, eps=None):
 
 
 def _mm_dtype_compat(self, mat2, out_dtype):
-    return matmul_persistent(self.contiguous(), mat2.contiguous(), out_dtype=out_dtype)
+    a = self if self.is_contiguous() else self.contiguous()
+    b = (
+        mat2
+        if (mat2.is_contiguous() or mat2.transpose(0, 1).is_contiguous())
+        else mat2.contiguous()
+    )
+    return matmul_persistent(a, b, out_dtype=out_dtype)
 
 
 _batch_invariant_MODE = False
 _batch_invariant_LIB = None
 _original_torch_bmm = None
+_prev_deep_gemm_deterministic = None
 
 
 def is_batch_invariant_mode_enabled():
@@ -1401,7 +1622,7 @@ def is_batch_invariant_mode_enabled():
 
 
 def enable_batch_invariant_mode(enable_bmm: bool = True):
-    global _batch_invariant_MODE, _batch_invariant_LIB, _original_torch_bmm
+    global _batch_invariant_MODE, _batch_invariant_LIB, _original_torch_bmm, _prev_deep_gemm_deterministic
     if _batch_invariant_MODE:
         return
 
@@ -1411,6 +1632,13 @@ def enable_batch_invariant_mode(enable_bmm: bool = True):
     _batch_invariant_LIB = torch.library.Library("aten", "IMPL")
 
     if not _is_npu:
+        if ENABLE_JIT_DEEPGEMM and _ENABLE_MM_DEEPGEMM:
+            get_det = getattr(deep_gemm, "get_deterministic_algorithms", None)
+            set_det = getattr(deep_gemm, "use_deterministic_algorithms", None)
+            if callable(get_det) and callable(set_det):
+                _prev_deep_gemm_deterministic = bool(get_det())
+                if not _prev_deep_gemm_deterministic:
+                    set_det(True)
         # Register for detected device
         _batch_invariant_LIB.impl("aten::mm", mm_batch_invariant, dispatch_key)
         _batch_invariant_LIB.impl("aten::mm.out", mm_out_batch_invariant, dispatch_key)
@@ -1461,12 +1689,17 @@ def enable_batch_invariant_mode(enable_bmm: bool = True):
 
 
 def disable_batch_invariant_mode():
-    global _batch_invariant_MODE, _batch_invariant_LIB, _original_torch_bmm
+    global _batch_invariant_MODE, _batch_invariant_LIB, _original_torch_bmm, _prev_deep_gemm_deterministic
     if _batch_invariant_LIB is not None:
         _batch_invariant_LIB._destroy()
     if _original_torch_bmm is not None:
         torch.bmm = _original_torch_bmm
         _original_torch_bmm = None
+    if _prev_deep_gemm_deterministic is not None and ENABLE_JIT_DEEPGEMM:
+        set_det = getattr(deep_gemm, "use_deterministic_algorithms", None)
+        if callable(set_det):
+            set_det(_prev_deep_gemm_deterministic)
+        _prev_deep_gemm_deterministic = None
     _batch_invariant_MODE = False
     _batch_invariant_LIB = None
 
