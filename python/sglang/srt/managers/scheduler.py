@@ -1547,6 +1547,23 @@ class Scheduler(
             self.chunked_prefill_size = None
         elif self.chunked_prefill_size is not None and self.chunked_prefill_size <= 0:
             self.chunked_prefill_size = None
+        if (
+            get_exec().deterministic.enable_deterministic_inference
+            and get_exec().moe.moe_a2a_backend == "deepep"
+            and get_exec().moe.deepep_mode == "low_latency"
+        ):
+            max_dispatch = envs.SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.get()
+            if (
+                self.chunked_prefill_size is None
+                or self.chunked_prefill_size > max_dispatch
+            ):
+                logger.warning(
+                    "Clamping per-rank chunked_prefill_size from %s to %d for "
+                    "deterministic DeepEP low_latency prefill.",
+                    self.chunked_prefill_size,
+                    max_dispatch,
+                )
+                self.chunked_prefill_size = max_dispatch
         self.chunked_reqs = IndexedReqList(ListKind.CHUNKED, abort=self._abort_chunked)
         self._pending_chunked_abort_req = None
         self.is_mixed_chunk = (

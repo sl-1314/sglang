@@ -27,6 +27,7 @@ from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
     HybridLinearAttnBackend,
     MambaAttnBackendBase,
 )
+from sglang.srt.layers.attention.linear.gdn_chunk_replay import GDNChunkReplayPool
 from sglang.srt.layers.attention.linear.gdn_prefill_graph import (
     GDNPrefillGraphMetadata,
     buckets_keep_chunk_o_block_size,
@@ -703,6 +704,35 @@ class GDNAttnBackend(MambaAttnBackendBase):
         self.prefill_graph_max_seqs = min(
             self.req_to_token_pool.size, envs.SGLANG_GDN_PREFILL_GRAPH_MAX_SEQS.get()
         )
+        self._bi_chunk_pool: Optional[GDNChunkReplayPool] = None
+        if (
+            is_batch_invariant_mode_enabled()
+            and is_cuda()
+            and not self.is_draft_worker
+        ):
+            from sglang.srt.configs.hybrid_arch import hybrid_gdn_config
+            from sglang.srt.runtime_context import linear_attn_tp_size
+
+            gdn_cfg = hybrid_gdn_config(model_runner.model_config)
+            la_tp = linear_attn_tp_size()
+            num_slots = self.state_pool.mamba_cache.temporal.shape[1]
+            self._bi_chunk_pool = GDNChunkReplayPool(
+                num_layers=len(self.state_layer_indices),
+                num_slots=num_slots,
+                layer_map=self.state_layer_indices,
+                num_k_heads=gdn_cfg.linear_num_key_heads // la_tp,
+                num_v_heads=gdn_cfg.linear_num_value_heads // la_tp,
+                head_k_dim=gdn_cfg.linear_key_head_dim,
+                head_v_dim=gdn_cfg.linear_value_head_dim,
+                dtype=model_runner.dtype,
+                device=self.device,
+                max_decode_bs=max(self.req_to_token_pool.size, 512),
+            )
+            self.state_pool.register_slot_state(self._bi_chunk_pool)
+            rank0_log(
+                f"Enabled BI GDNChunkReplayPool: layers={len(self.state_layer_indices)}, "
+                f"slots={num_slots}, nk={self._bi_chunk_pool.nk}, nv={self._bi_chunk_pool.nv}"
+            )
 
     def _assert_lossless_verify_kernel(self):
         """Only the Triton verify kernel writes the (u, k, g) tuple ring.
@@ -771,6 +801,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
             envs.SGLANG_ENABLE_GDN_PREFILL_GRAPH_EXTEND.get()
             # drafts keep their eager GDN extend; only the target's is captured
             and not self.is_draft_worker
+            and not is_batch_invariant_mode_enabled()
             and self._prefill_graph_extend_supported()
         )
 
@@ -1257,7 +1288,10 @@ class GDNAttnBackend(MambaAttnBackendBase):
 
         # Skip split + reshape + separate gating kernel by consuming
         # the packed mixed_qkv directly in a single fused Triton kernel.
-        if self.kernel_dispatcher.supports_packed_decode:
+        if (
+            self.kernel_dispatcher.supports_packed_decode
+            and self._bi_chunk_pool is None
+        ):
             core_attn_out = self.kernel_dispatcher.packed_decode(
                 mixed_qkv=mixed_qkv,
                 a=a,
@@ -1290,6 +1324,24 @@ class GDNAttnBackend(MambaAttnBackendBase):
         query = query.view(1, bs, layer.num_q_heads, layer.head_q_dim)
         key = key.view(1, bs, layer.num_k_heads, layer.head_k_dim)
         value = value.view(1, bs, layer.num_v_heads, layer.head_v_dim)
+
+        if self._bi_chunk_pool is not None:
+            g, beta = self._prefill_gates(layer, a, b)
+            core_attn_out = self._bi_chunk_pool.decode_step(
+                layer_id=layer.layer_id,
+                q=query,
+                k=key,
+                v=value,
+                g=g,
+                beta=beta,
+                ssm_states=ssm_states,
+                cache_indices=cache_indices,
+                scale=layer.head_k_dim**-0.5,
+            )
+            self._track_mamba_state_decode(
+                forward_batch, conv_states, ssm_states, cache_indices, layer.layer_id
+            )
+            return (core_attn_out, z) if return_z else core_attn_out
 
         core_attn_out = self.kernel_dispatcher.decode(
             q=query,
@@ -1726,6 +1778,24 @@ class GDNAttnBackend(MambaAttnBackendBase):
                     dtype=torch.float32,
                     device=ssm_states.device,
                 )
+            h_boundary = None
+            bi_seq_lens_cpu = None
+            bi_track_chunk_idx = None
+            if (
+                self._bi_chunk_pool is not None
+                and h_track_buf is None
+                and actual_seq_len > 0
+            ):
+                (
+                    h_boundary,
+                    bi_track_chunk_idx,
+                    bi_seq_lens_cpu,
+                ) = self._bi_chunk_pool.prepare_extend_boundary_capture(
+                    seq_lens_cpu=forward_batch.extend_seq_lens_cpu,
+                    query_start_loc=query_start_loc,
+                    ssm_states=ssm_states_contig,
+                )
+
             core_attn_out, last_recurrent_state, h = self.kernel_dispatcher.extend(
                 q=query,
                 k=key,
@@ -1750,17 +1820,49 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 prefill_metadata=self.kernel_prefill_metadata,
                 layer_id=layer.layer_id,
                 extend_prefix_lens=forward_batch.extend_prefix_lens,
-                track_state=h_track_buf,
+                track_state=(
+                    h_boundary if h_boundary is not None else h_track_buf
+                ),
                 needs_track_state=(
-                    forward_metadata.has_mamba_track_mask
-                    and forward_metadata.track_ssm_h_src.numel() > 0
+                    (h_boundary is not None)
+                    or (
+                        forward_metadata.has_mamba_track_mask
+                        and forward_metadata.track_ssm_h_src.numel() > 0
+                    )
                 ),
                 track_chunk_idx=(
-                    forward_metadata.track_chunk_idx
-                    if h_track_buf is not None
-                    else None
+                    bi_track_chunk_idx
+                    if h_boundary is not None
+                    else (
+                        forward_metadata.track_chunk_idx
+                        if h_track_buf is not None
+                        else None
+                    )
                 ),
             )
+
+            if self._bi_chunk_pool is not None and actual_seq_len > 0:
+                if bi_seq_lens_cpu is None:
+                    bi_seq_lens_cpu = (
+                        forward_batch.extend_seq_lens_cpu
+                        or (query_start_loc[1:] - query_start_loc[:-1])
+                        .detach()
+                        .cpu()
+                        .tolist()
+                    )
+                self._bi_chunk_pool.record_extend(
+                    layer_id=layer.layer_id,
+                    q=query,
+                    k=key,
+                    v=value,
+                    g=g,
+                    beta=beta,
+                    ssm_states=ssm_states_contig,
+                    cache_indices=state_cache_indices,
+                    query_start_loc=query_start_loc,
+                    seq_lens_cpu=bi_seq_lens_cpu,
+                    h_boundary=h_boundary,
+                )
 
             if is_npu() and last_recurrent_state is not None:
                 last_recurrent_state = last_recurrent_state.to(

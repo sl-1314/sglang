@@ -16,6 +16,7 @@ import msgspec
 import torch
 import torch.nn.functional as F
 
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.layers.attention.kv_shard_hooks import (
@@ -2273,8 +2274,9 @@ class QwenSparseAttnBackend(AttentionBackend):
             output = attention(q, k_buffer, v_buffer, slots, layer.scaling)
             return output.reshape(q.shape[0], -1)
 
+        bi_mode = is_batch_invariant_mode_enabled()
         topk_indices = topk_indices.to(torch.int32).contiguous()
-        trtllm_decode = _resolve_trtllm_sparse_decode()
+        trtllm_decode = None if bi_mode else _resolve_trtllm_sparse_decode()
         if trtllm_decode is not None:
             return self._forward_trtllm_sparse(
                 q,
@@ -2287,7 +2289,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                 trtllm_decode,
             )
 
-        flydsl_decode = _resolve_flydsl_sparse_decode()
+        flydsl_decode = None if bi_mode else _resolve_flydsl_sparse_decode()
         if flydsl_decode is not None and flydsl_decode.can_use_flydsl_qsa_sparse_decode(
             q, k_buffer, v_buffer
         ):
@@ -2352,7 +2354,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             batch,
             topk,
         )
-        if is_hip():
+        if is_hip() or bi_mode:
             relative_indices = torch.arange(
                 topk, dtype=torch.int32, device=q.device
             ).expand(batch, -1)

@@ -42,7 +42,7 @@ from sglang.srt.connector import ConnectorType
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.linear.utils import pp_spec_stable_rows_enabled
 from sglang.srt.model_executor.cuda_graph_config import Backend, Phase, with_phase
-from sglang.srt.runtime_context import get_platform
+from sglang.srt.runtime_context import attn_dp_enabled_of, get_platform
 from sglang.srt.utils.common import (
     parse_connector_type,
 )
@@ -715,7 +715,25 @@ def handle_deterministic_inference(server_args: Any):
                     "implements on those archs."
                 )
 
-        if attention_backend not in RADIX_SUPPORTED_DETERMINISTIC_ATTENTION_BACKEND:
+        has_linear_attn = False
+        if parse_connector_type(cfg.model_path) != ConnectorType.INSTANCE:
+            try:
+                hf_config = model_config_of(server_args).hf_config
+                text_cfg = (
+                    hf_config.get_text_config()
+                    if hasattr(hf_config, "get_text_config")
+                    else hf_config
+                )
+                has_linear_attn = "linear_attention" in (
+                    getattr(text_cfg, "layer_types", None) or []
+                )
+            except Exception:
+                pass
+
+        if (
+            attention_backend not in RADIX_SUPPORTED_DETERMINISTIC_ATTENTION_BACKEND
+            or has_linear_attn
+        ):
             # Currently, only certain backends support radix cache. Support for other backends is in progress
             declare_resolution(
                 server_args,
@@ -723,7 +741,7 @@ def handle_deterministic_inference(server_args: Any):
                 disable_radix_cache=True,
             )
             logger.warning(
-                f"Currently radix cache is not compatible with {attention_backend} attention backend for deterministic inference. It will be supported in the future."
+                f"Currently radix cache is not compatible with {attention_backend} attention backend (linear_attn={has_linear_attn}) for deterministic inference. It will be supported in the future."
             )
 
         # Check TP size
@@ -760,4 +778,67 @@ def handle_deterministic_inference(server_args: Any):
                 os.environ["NCCL_MAX_NCHANNELS"] = nchannels
                 logger.warning(
                     "NCCL_ALGO is set to 'allreduce:tree', the NCCL channel count is pinned, and custom and symmetric-memory all reduce are disabled for deterministic inference when TP size > 1."
+                )
+
+        if cfg.moe_a2a_backend == "deepep" and cfg.deepep_mode in ("auto", "low_latency"):
+            if cfg.deepep_mode == "auto":
+                declare_resolution(
+                    server_args,
+                    "_handle_deterministic_inference",
+                    deepep_mode="low_latency",
+                )
+                logger.warning(
+                    "Forcing --deepep-mode low_latency under deterministic inference: "
+                    "DeepEP auto mode switches between normal (rank-ordered combine) "
+                    "and low_latency (topk-slot-ordered combine), breaking PD parity "
+                    "and EP-degree invariance."
+                )
+            if not envs.SGLANG_FLASHINFER_PREFILL_SPLIT_TILE_SIZE.is_set():
+                envs.SGLANG_FLASHINFER_PREFILL_SPLIT_TILE_SIZE.set(1024)
+            if not envs.SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.is_set():
+                envs.SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.set(1024)
+            max_dispatch = envs.SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.get()
+            dp_scale = cfg.attn_dp_size if attn_dp_enabled_of(cfg) else 1
+            max_chunk = max_dispatch * dp_scale
+            if cfg.chunked_prefill_size is None or cfg.chunked_prefill_size > max_chunk:
+                declare_resolution(
+                    server_args,
+                    "_handle_deterministic_inference",
+                    chunked_prefill_size=max_chunk,
+                )
+                prefill_cfg = cfg.cuda_graph_config.prefill
+                if (
+                    prefill_cfg.backend != Backend.DISABLED
+                    and (
+                        prefill_cfg.max_bs is None
+                        or prefill_cfg.max_bs > max_chunk
+                    )
+                    and (Phase.PREFILL, "max_bs")
+                    not in server_args._cuda_graph_config_locked
+                ):
+                    from sglang.srt.arg_groups.cuda_graph_hook import (
+                        generate_prefill_cuda_graph_batch_sizes,
+                    )
+
+                    clamped = {"max_bs": max_chunk}
+                    if (
+                        Phase.PREFILL,
+                        "bs",
+                    ) not in server_args._cuda_graph_config_locked:
+                        clamped["bs"] = generate_prefill_cuda_graph_batch_sizes(
+                            max_chunk
+                        )
+                    declare_resolution(
+                        server_args,
+                        "_handle_deterministic_inference",
+                        cuda_graph_config=with_phase(
+                            cfg.cuda_graph_config, Phase.PREFILL, **clamped
+                        ),
+                    )
+                logger.warning(
+                    "Clamped --chunked-prefill-size to %d (%d/rank * attn_dp_size=%d) "
+                    "for deterministic DeepEP low_latency prefill.",
+                    max_chunk,
+                    max_dispatch,
+                    dp_scale,
                 )
