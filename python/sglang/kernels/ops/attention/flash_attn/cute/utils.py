@@ -361,6 +361,13 @@ def smid(*, loc=None, ip=None) -> Int32:
     )
 
 
+_NVVM_FMAX_POS_ARGS = sum(
+    1
+    for p in inspect.signature(nvvm.fmax).parameters.values()
+    if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+)
+
+
 @dsl_user_op
 def fmax(
     a: float | Float32,
@@ -370,10 +377,8 @@ def fmax(
     loc=None,
     ip=None,
 ) -> Float32:
-    from cutlass import CUDA_VERSION
-
-    # * NVVM call based on nvvm version
-    if CUDA_VERSION.major == 12 and CUDA_VERSION.minor == 9:
+    # * NVVM call based on nvvm binding signature (cutlass-dsl >= 4.4 drops explicit T.f32() even on CUDA 12.9)
+    if _NVVM_FMAX_POS_ARGS >= 3:
         # Old API: requires explicit result type as first positional argument
         return Float32(
             nvvm.fmax(
