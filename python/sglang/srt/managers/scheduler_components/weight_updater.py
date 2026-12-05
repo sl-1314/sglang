@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import gc
 import logging
 import time
 import traceback
@@ -529,6 +530,8 @@ class SchedulerWeightUpdaterManager:
             self.memory_saver_adapter.pause(GPU_MEMORY_TYPE_CUDA_GRAPH)
 
         torch.get_device_module().synchronize()
+        gc.collect()
+        torch.get_device_module().empty_cache()
         # The verdict leaves on return; every TP peer must have released by then.
         torch.distributed.barrier(group=self.tp_cpu_group)
 
