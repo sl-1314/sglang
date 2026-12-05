@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import logging
 import math
+from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
 
 import torch
@@ -23,6 +24,7 @@ from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
 )
 from sglang.srt.environ import envs
+from sglang.srt.utils.torch_memory_saver_adapter import tms_disable_if_active
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.layers.amx_utils import (
     CPUQuantMethod,
@@ -1825,25 +1827,29 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                         )
 
         # WEIGHTS
+        _fp4_staging = is_fp4_expert and getattr(
+            quant_config, "dequant_fp4_to_fp8", False
+        )
         if is_fp4_expert:
-            w13_weight = torch.nn.Parameter(
-                torch.empty(
-                    num_experts,
-                    w13_num_shards * intermediate_size_per_partition,
-                    hidden_size // 2,
-                    dtype=torch.int8,
-                ),
-                requires_grad=False,
-            )
-            w2_weight = torch.nn.Parameter(
-                torch.empty(
-                    num_experts,
-                    hidden_size,
-                    intermediate_size_per_partition // 2,
-                    dtype=torch.int8,
-                ),
-                requires_grad=False,
-            )
+            with (tms_disable_if_active() if _fp4_staging else nullcontext()):
+                w13_weight = torch.nn.Parameter(
+                    torch.empty(
+                        num_experts,
+                        w13_num_shards * intermediate_size_per_partition,
+                        hidden_size // 2,
+                        dtype=torch.int8,
+                    ),
+                    requires_grad=False,
+                )
+                w2_weight = torch.nn.Parameter(
+                    torch.empty(
+                        num_experts,
+                        hidden_size,
+                        intermediate_size_per_partition // 2,
+                        dtype=torch.int8,
+                    ),
+                    requires_grad=False,
+                )
         elif _is_hip and _use_hip_int4:
             # INT4 MoE weight - INT32 packed
             w13_weight = torch.nn.Parameter(
@@ -1921,24 +1927,25 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 fp4_scale_dtype = (
                     torch.float8_e8m0fnu if _use_aiter or is_xpu() else torch.float32
                 )
-            w13_weight_scale = torch.nn.Parameter(
-                torch.ones(
-                    num_experts,
-                    w13_num_shards * intermediate_size_per_partition,
-                    hidden_size // fp4_block_k,
-                    dtype=fp4_scale_dtype,
-                ),
-                requires_grad=False,
-            )
-            w2_weight_scale = torch.nn.Parameter(
-                torch.ones(
-                    num_experts,
-                    hidden_size,
-                    intermediate_size_per_partition // fp4_block_k,
-                    dtype=fp4_scale_dtype,
-                ),
-                requires_grad=False,
-            )
+            with (tms_disable_if_active() if _fp4_staging else nullcontext()):
+                w13_weight_scale = torch.nn.Parameter(
+                    torch.ones(
+                        num_experts,
+                        w13_num_shards * intermediate_size_per_partition,
+                        hidden_size // fp4_block_k,
+                        dtype=fp4_scale_dtype,
+                    ),
+                    requires_grad=False,
+                )
+                w2_weight_scale = torch.nn.Parameter(
+                    torch.ones(
+                        num_experts,
+                        hidden_size,
+                        intermediate_size_per_partition // fp4_block_k,
+                        dtype=fp4_scale_dtype,
+                    ),
+                    requires_grad=False,
+                )
             layer.register_parameter("w13_weight_scale_inv", w13_weight_scale)
             layer.register_parameter("w2_weight_scale_inv", w2_weight_scale)
         elif block_quant:
@@ -2507,17 +2514,31 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                     (layer.w2_weight, layer.w2_weight_scale_inv),
                 ]:
                     num_experts = weight_param.shape[0]
-                    new_weights = []
-                    new_scales = []
-                    for e in range(num_experts):
-                        w, s = cast_e2m1fn_to_e4m3fn(
-                            weight_param.data[e], scale_param.data[e]
-                        )
-                        new_weights.append(w)
-                        new_scales.append(s)
-                    weight_param.data = torch.stack(new_weights)
-                    scale_param.data = torch.stack(new_scales).float()
+                    old_w = weight_param.data
+                    old_s = scale_param.data
+                    with tms_disable_if_active():
+                        w0, s0 = cast_e2m1fn_to_e4m3fn(old_w[0], old_s[0])
+                    dst_w = torch.empty(
+                        (num_experts, *w0.shape), dtype=w0.dtype, device=w0.device
+                    )
+                    dst_s = torch.empty(
+                        (num_experts, *s0.shape),
+                        dtype=torch.float32,
+                        device=s0.device,
+                    )
+                    dst_w[0].copy_(w0)
+                    dst_s[0].copy_(s0)
+                    del w0, s0
+                    for e in range(1, num_experts):
+                        with tms_disable_if_active():
+                            w, s = cast_e2m1fn_to_e4m3fn(old_w[e], old_s[e])
+                        dst_w[e].copy_(w)
+                        dst_s[e].copy_(s)
+                        del w, s
+                    weight_param.data = dst_w
+                    scale_param.data = dst_s
                     scale_param.format_ue8m0 = False
+                    del old_w, old_s
                 self.is_fp4_expert = False
                 self.weight_block_size = [128, 128]
                 self.w2_weight_block_size = None

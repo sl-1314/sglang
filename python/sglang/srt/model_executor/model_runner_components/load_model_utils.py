@@ -453,6 +453,8 @@ def load_model_with_memory_saver(
     # To avoid conflict with memory_saver_adapter.region, empty_cache operation is now moved here.
     if _is_npu:
         torch.npu.empty_cache()
+    elif device == "cuda":
+        current_platform.empty_cache()
     monkey_patch_vllm_parallel_state(reverse=True)
 
     return LoadedModel(

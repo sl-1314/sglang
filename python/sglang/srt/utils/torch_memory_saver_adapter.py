@@ -162,3 +162,15 @@ class _TorchMemorySaverAdapterNoop(TorchMemorySaverAdapter):
     @property
     def enabled(self):
         return False
+
+
+@contextmanager
+def tms_disable_if_active():
+    """Temporarily allocate ephemeral tensors outside TorchMemorySaver's MemPool."""
+    if import_error is None and _memory_saver is not None and _memory_saver.enabled:
+        impl = getattr(_memory_saver, "_impl", None)
+        if impl is not None and impl._binary_wrapper.cdll.tms_get_interesting_region():
+            with _memory_saver.disable():
+                yield
+            return
+    yield

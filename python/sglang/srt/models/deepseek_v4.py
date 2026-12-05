@@ -25,6 +25,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 import sglang.srt.models.deepseek_v2 as deepseek_v2
+from sglang.srt.utils.torch_memory_saver_adapter import tms_disable_if_active
 from sglang.kernels.ops.attention.dsv4 import (
     fused_norm_rope_inplace,
     fused_q_norm_rope,
@@ -5957,14 +5958,14 @@ def _dequant_fp8(weight: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
     # Block size is per-checkpoint: V4 128x128, V4.1 32x32.
     bn = weight.shape[0] // scale.shape[0]
     bk = weight.shape[1] // scale.shape[1]
-    weight_f32 = rearrange(
-        weight.float(), "(sn bn) (sk bk) -> sn bn sk bk", bn=bn, bk=bk
-    )
-    result = rearrange(
-        weight_f32 * scale.float()[:, None, :, None], "sn bn sk bk -> (sn bn) (sk bk)"
-    )
-
-    return result.to(torch.bfloat16)
+    with tms_disable_if_active():
+        weight_f32 = rearrange(
+            weight.float(), "(sn bn) (sk bk) -> sn bn sk bk", bn=bn, bk=bk
+        )
+        result = rearrange(
+            weight_f32 * scale.float()[:, None, :, None], "sn bn sk bk -> (sn bn) (sk bk)"
+        )
+        return result.to(torch.bfloat16)
 
 
 def _clone_if_runai_streamed_tensor(tensor: torch.Tensor) -> torch.Tensor:

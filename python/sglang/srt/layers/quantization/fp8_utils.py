@@ -32,6 +32,7 @@ from sglang.kernels.ops.quantization.fp8_kernel import (
     static_quant_fp8,
 )
 from sglang.srt.environ import envs
+from sglang.srt.utils.torch_memory_saver_adapter import tms_disable_if_active
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.layers import deep_gemm_wrapper, offloader
 from sglang.srt.layers.quantization.mxfp4_tensor import MXFP4QuantizeUtil
@@ -2589,12 +2590,35 @@ def requant_weight_ue8m0_inplace(weight, weight_scale_inv, weight_block_size):
     assert isinstance(weight, torch.nn.Parameter)
     assert isinstance(weight_scale_inv, torch.nn.Parameter)
 
-    new_weight, new_weight_scale_inv = requant_weight_ue8m0(
-        weight.to(weight_scale_inv.device), weight_scale_inv, weight_block_size
-    )
+    with tms_disable_if_active():
+        new_weight, new_weight_scale_inv = requant_weight_ue8m0(
+            weight.to(weight_scale_inv.device), weight_scale_inv, weight_block_size
+        )
 
-    offloader.update_param(weight, new_weight)
-    weight_scale_inv.data = new_weight_scale_inv
+    if (
+        weight.device == new_weight.device
+        and weight.data.shape == new_weight.shape
+        and weight.data.dtype == new_weight.dtype
+        and weight.data.stride() == new_weight.stride()
+    ):
+        weight.data.copy_(new_weight)
+    else:
+        dst_weight = torch.empty_like(new_weight)
+        dst_weight.copy_(new_weight)
+        offloader.update_param(weight, dst_weight)
+
+    nbytes = new_weight_scale_inv.untyped_storage().size()
+    base = torch.empty(
+        nbytes, dtype=torch.uint8, device=new_weight_scale_inv.device
+    )
+    dst_scale = base.view(new_weight_scale_inv.dtype).as_strided(
+        new_weight_scale_inv.shape,
+        new_weight_scale_inv.stride(),
+        new_weight_scale_inv.storage_offset(),
+    )
+    dst_scale.copy_(new_weight_scale_inv)
+    weight_scale_inv.data = dst_scale
+    del new_weight, new_weight_scale_inv
 
 
 def requant_block_scale_ue8m0_for_deepgemm(
