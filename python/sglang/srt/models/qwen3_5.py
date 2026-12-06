@@ -463,7 +463,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
 
         # State parameters
         self.dt_bias = nn.Parameter(
-            torch.ones(self.num_v_heads // self.attn_tp_size),
+            torch.ones(self.num_v_heads // self.attn_tp_size, dtype=torch.float32),
         )
         self.A_log = nn.Parameter(
             torch.empty(self.num_v_heads // self.attn_tp_size, dtype=torch.float32),
@@ -737,7 +737,23 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         BF16 parameters alias the packed rows. FP8 keeps the original layouts
         for the separate path and publishes its derived-cache update constraint.
         """
-        if not (_is_cuda or _use_aiter) or self._fused_in_proj_weight is not None:
+        if not (_is_cuda or _use_aiter):
+            return
+        if envs.SGLANG_ENABLE_DETERMINISTIC_INFERENCE.get():
+            self._fused_in_proj_weight = None
+            return
+        if self._fused_in_proj_weight is not None:
+            qkvz, ba = self.in_proj_qkvz, self.in_proj_ba
+            if (
+                qkvz.weight.dtype == torch.bfloat16
+                and ba.weight.dtype == torch.bfloat16
+                and self._fused_in_proj_qkvz_width > 0
+                and qkvz.weight.data.data_ptr() != self._fused_in_proj_weight.data_ptr()
+            ):
+                self._fused_in_proj_weight[: self._fused_in_proj_qkvz_width].copy_(qkvz.weight.data)
+                self._fused_in_proj_weight[self._fused_in_proj_qkvz_width :].copy_(ba.weight.data)
+                qkvz.weight.data = self._fused_in_proj_weight[: self._fused_in_proj_qkvz_width]
+                ba.weight.data = self._fused_in_proj_weight[self._fused_in_proj_qkvz_width :]
             return
         if (
             _use_aiter

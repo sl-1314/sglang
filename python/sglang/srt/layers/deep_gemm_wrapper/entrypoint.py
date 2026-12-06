@@ -124,6 +124,8 @@ def grouped_gemm_nt_bf16_masked(
 ):
     num_groups, _, k = a.shape
     _, n, _ = b.shape
+    if envs.SGLANG_ENABLE_DETERMINISTIC_INFERENCE.get() and expected_m > 64:
+        expected_m = 64
     kernel_type = compile_utils.DeepGemmKernelType.GROUPED_GEMM_NT_BF16_MASKED
 
     with compile_utils.deep_gemm_execution_hook(
