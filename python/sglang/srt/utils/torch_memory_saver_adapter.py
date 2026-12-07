@@ -1,4 +1,5 @@
 import logging
+import os
 from abc import ABC
 from contextlib import contextmanager
 
@@ -98,6 +99,13 @@ class _TorchMemorySaverAdapterReal(TorchMemorySaverAdapter):
         return torch_memory_saver.configure_subprocess()
 
     def region(self, tag: str, enable_cpu_backup: bool = False):
+        cpu_backup_backend = os.environ.get("SGLANG_TMS_CPU_BACKUP_BACKEND") or None
+        if enable_cpu_backup and cpu_backup_backend is not None:
+            return _memory_saver.region(
+                tag=tag,
+                enable_cpu_backup=enable_cpu_backup,
+                cpu_backup_backend=cpu_backup_backend,
+            )
         return _memory_saver.region(tag=tag, enable_cpu_backup=enable_cpu_backup)
 
     def cuda_graph(self, **kwargs):
