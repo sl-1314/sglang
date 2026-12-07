@@ -2116,8 +2116,12 @@ class Qwen4ExpAttentionDecoderLayer(
         from sglang.srt.layers.attention.qsa.glue import build_qsa_indexer
 
         self.is_qsa = is_qwen_qsa(config)
+        disable_kv_fp4_quant = os.environ.get(
+            "SGLANG_QWEN4_DISABLE_KV_FP4_QUANT", ""
+        ).lower() in ("1", "true", "yes")
         self.kv_fp4_quant = (
-            config.source_model_type in QWEN4_MODEL_TYPES
+            not disable_kv_fp4_quant
+            and config.source_model_type in QWEN4_MODEL_TYPES
             and get_model().kv_cache_dtype != "fp4_e4m3_block16"
         )
         # The prefill graphs' top-k bridges, newest first. Buckets share the newest.
