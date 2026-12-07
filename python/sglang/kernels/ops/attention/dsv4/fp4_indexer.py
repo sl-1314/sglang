@@ -299,6 +299,39 @@ def _e2m1_decode(code):
 
 
 @triton.jit
+def _reduce_head_scores_tile(s):
+    """Reduce [H, BLOCK_L] fp32 weighted-ReLU scores to [BLOCK_L] fp32 (bf16-rounded).
+
+    For H == 32, uses four interleaved accumulators matching
+    ``index_score_reduce._reduce_32_heads`` (Torch Reduce.cuh vt0=4) bit-for-bit
+    so decode logits agree with SGLang prefill and Automodel prefill.
+    """
+    H: tl.constexpr = s.shape[0]
+    BLOCK_L: tl.constexpr = s.shape[1]
+    if H == 32:
+        s5 = tl.reshape(s, (2, 2, 2, 4, BLOCK_L))
+        g0123, g4567 = tl.split(tl.permute(s5, (3, 4, 1, 2, 0)))  # [4, BLOCK_L, 2, 2]
+        g01, g23 = tl.split(tl.permute(g0123, (0, 1, 3, 2)))  # [4, BLOCK_L, 2]
+        g45, g67 = tl.split(tl.permute(g4567, (0, 1, 3, 2)))  # [4, BLOCK_L, 2]
+        g0, g1 = tl.split(g01)  # [4, BLOCK_L]
+        g2, g3 = tl.split(g23)
+        g4, g5 = tl.split(g45)
+        g6, g7 = tl.split(g67)
+        acc = g0 + g1
+        acc = acc + g2
+        acc = acc + g3
+        acc = acc + g4
+        acc = acc + g5
+        acc = acc + g6
+        acc = acc + g7
+        a01, a23 = tl.split(tl.permute(tl.reshape(acc, (2, 2, BLOCK_L)), (1, 2, 0)))
+        a0, a1 = tl.split(tl.permute(a01, (1, 0)))
+        a2, a3 = tl.split(tl.permute(a23, (1, 0)))
+        return (((a0 + a1) + a2) + a3).to(tl.bfloat16).to(tl.float32)
+    return tl.sum(s, axis=0).to(tl.bfloat16).to(tl.float32)
+
+
+@triton.jit
 def _fp4_index_logits_tile(
     q_ptr,
     w_ptr,
@@ -360,7 +393,7 @@ def _fp4_index_logits_tile(
     s = tl.maximum(s, 0.0)
     w = tl.load(w_ptr + b * stride_wb + offs_h).to(tl.float32)
     s = (s * w[:, None]).to(tl.bfloat16).to(tl.float32)
-    logit = tl.sum(s, axis=0).to(tl.bfloat16).to(tl.float32)
+    logit = _reduce_head_scores_tile(s)
     logit = tl.where(valid, logit, float("-inf"))
     return logit
 
@@ -663,7 +696,7 @@ def _fp4_index_logits_from_k(q_even, q_odd, w, k_low, k_high, valid):
     s = acc.to(tl.bfloat16).to(tl.float32)
     s = tl.maximum(s, 0.0)
     s = (s * w[:, None]).to(tl.bfloat16).to(tl.float32)
-    logit = tl.sum(s, axis=0).to(tl.bfloat16).to(tl.float32)
+    logit = _reduce_head_scores_tile(s)
     return tl.where(valid, logit, float("-inf"))
 
 

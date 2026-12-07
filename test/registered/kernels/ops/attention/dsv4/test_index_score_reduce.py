@@ -165,6 +165,46 @@ class TestReduceHeadScoresCUDA(unittest.TestCase):
         weights = torch.empty(0, 32, device="cuda", dtype=torch.bfloat16)
         self._check(scores, weights, launches=False)
 
+    def test_fp4_indexer_matches_reduce_32_heads(self):
+        from sglang.kernels.ops.attention.dsv4.fp4_indexer import (
+            fp4_index_logits_decode,
+            fp4_index_logits_paged,
+            index_k_rope_pack,
+        )
+
+        # Cancellation across heads exposes tree-sum vs 4-way strided accumulation:
+        # heads 0 & 4 carry +2**24 and -2**24 (lane 0), heads 1 & 2 carry 1.0 and 2**-8.
+        page_size = 64
+        width = 8
+        q = torch.zeros(2, 32, 128, device="cuda", dtype=torch.bfloat16)
+        q[:, :, 0] = 1.0
+        weights = torch.zeros(2, 32, device="cuda", dtype=torch.bfloat16)
+        weights[0, torch.tensor([0, 4, 1, 2])] = torch.tensor(
+            [2**24, -(2**24), 1.0, 2**-8], device="cuda", dtype=torch.bfloat16
+        )
+        weights[1] = -weights[0]
+        k = torch.zeros(width, 128, device="cuda", dtype=torch.bfloat16)
+        k[:, 0] = 1.0
+        freqs = torch.ones(width, 64, device="cuda", dtype=torch.complex64)
+        table = torch.empty(1, page_size * 68, device="cuda", dtype=torch.uint8)
+        loc = torch.arange(width, device="cuda", dtype=torch.int64)
+        index_k_rope_pack(k, freqs, 64, cache=table, loc=loc)
+
+        dot_scores = torch.einsum("bhd,nd->bhn", q, k)
+        expected = reduce_head_scores(dot_scores, weights)
+
+        slots = torch.arange(width, device="cuda", dtype=torch.int64).unsqueeze(0).expand(2, -1).contiguous()
+        lens_i64 = torch.full((2,), width, device="cuda", dtype=torch.int64)
+        actual_decode = fp4_index_logits_decode(q, weights, slots, lens_i64, table, page_size)
+        self.assertTrue(torch.equal(actual_decode, expected))
+
+        req = torch.arange(2, device="cuda", dtype=torch.int32)
+        req_table = slots.to(torch.int32)
+        actual_paged = fp4_index_logits_paged(
+            q, weights, req, req_table, lens_i64.to(torch.int32), table, page_size, width, 1
+        )
+        self.assertTrue(torch.equal(actual_paged, expected))
+
 
 if __name__ == "__main__":
     unittest.main()
