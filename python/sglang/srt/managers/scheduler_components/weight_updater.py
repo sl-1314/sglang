@@ -530,6 +530,8 @@ class SchedulerWeightUpdaterManager:
         # Only tags not yet released; each is recorded once its own release succeeds.
         tags = set(tags) - self.offload_tags
 
+        torch.get_device_module().synchronize()
+
         if GPU_MEMORY_TYPE_KV_CACHE in tags:
             if scheduler is not None:
                 # Held requests keep no KV and wait out the release.
@@ -542,9 +544,10 @@ class SchedulerWeightUpdaterManager:
                     queue = getattr(scheduler, "disagg_prefill_bootstrap_queue", None)
                     if queue is not None:
                         queue.release_memory_occupation()
-            self.memory_saver_adapter.pause(GPU_MEMORY_TYPE_KV_CACHE)
-            # Cannot be refused: its idle gate is the check at the top.
+            # Flush before pausing KV_CACHE: hybrid/PLE state pools zero GPU buffers owned by KV_CACHE.
             self.flush_cache()
+            torch.get_device_module().synchronize()
+            self.memory_saver_adapter.pause(GPU_MEMORY_TYPE_KV_CACHE)
             self.offload_tags.add(GPU_MEMORY_TYPE_KV_CACHE)
 
         if GPU_MEMORY_TYPE_WEIGHTS in tags:
@@ -552,6 +555,7 @@ class SchedulerWeightUpdaterManager:
             self.stashed_model_static_state = _export_static_state(
                 self.tp_worker.model_runner.model
             )
+            torch.get_device_module().synchronize()
             control_request_barrier()
             self.memory_saver_adapter.pause(GPU_MEMORY_TYPE_WEIGHTS)
             self.offload_tags.add(GPU_MEMORY_TYPE_WEIGHTS)
@@ -609,6 +613,7 @@ class SchedulerWeightUpdaterManager:
                     if queue is not None:
                         queue.resume_memory_occupation()
             self.offload_tags.discard(GPU_MEMORY_TYPE_KV_CACHE)
+            self.flush_cache(empty_cache=False)
 
         return ResumeMemoryOccupationReqOutput()
 

@@ -7170,8 +7170,13 @@ class Scheduler(
         self, empty_cache: bool = True, *, pp_all_idle: bool = False
     ) -> bool:
         """Flush memory pools (e.g., KV cache, Mamba cache) and optionally empty device allocator cache."""
+        from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
+
         # After the PP vote, every stage must enter reset on the same iteration.
         if pp_all_idle or self.is_fully_idle(ignore_waiting=self.pause_state.paused):
+            kv_offloaded = GPU_MEMORY_TYPE_KV_CACHE in getattr(
+                self.weight_updater, "offload_tags", ()
+            )
             self.cur_batch_for_debug = None
             self.last_batch = None
             if self.uocr_runtime is not None:
@@ -7186,13 +7191,14 @@ class Scheduler(
                     },
                 )
             self.tree_cache.reset()
-            self.req_to_token_pool.clear()
-            self.token_to_kv_pool_allocator.clear()
-            self.req_to_token_pool.reset_aux_cache_allocator()
+            if not kv_offloaded:
+                self.req_to_token_pool.clear()
+                self.token_to_kv_pool_allocator.clear()
+                self.req_to_token_pool.reset_aux_cache_allocator()
             self.grammar_manager.clear()
             self.metrics_reporter.reset_metrics()
 
-            if self.draft_worker:
+            if self.draft_worker and not kv_offloaded:
                 self.draft_worker.clear_cache_pool()
 
             # Encoder outputs depend on the weights; drop them before empty_cache().
@@ -7204,7 +7210,8 @@ class Scheduler(
             # state-synchronous, but DP groups may diverge.
             if self.metrics_reporter.is_stats_logging_rank:
                 logger.info("Cache flushed successfully!")
-            self.invariant_checker.run(CheckPhase.FLUSH)
+            if not kv_offloaded:
+                self.invariant_checker.run(CheckPhase.FLUSH)
             self.gc_controller.on_cache_reset()
             success = True
         else:
